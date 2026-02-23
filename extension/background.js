@@ -11,6 +11,7 @@ const DEFAULTS = {
   reconnectMs: 5000,
   syncDebounceMs: 1000,
   serverAutoDetect: true,
+  browserNameOverride: '',
 };
 
 const HEARTBEAT_ALARM = 'synctabs-heartbeat';
@@ -55,25 +56,69 @@ async function saveSettings(partial) {
   await chrome.storage.local.set({ synctabs_settings: settings });
 }
 
-// ─── Browser Detection ────────────────────────────────────────────────────────
-function detectBrowser() {
-  const ua = navigator.userAgent;
-  // Order matters: more specific brands first
-  if (ua.includes('Edg/')) return 'Microsoft Edge';
-  if (ua.includes('Brave')) return 'Brave';
-  if (ua.includes('Vivaldi')) return 'Vivaldi';
-  if (ua.includes('OPR/') || ua.includes('Opera')) return 'Opera';
-  if (ua.includes('Chrome/')) return 'Google Chrome';
+function normalizeBrowserName(name) {
+  if (typeof name !== 'string') return '';
+  return name.trim().replace(/\s+/g, ' ').slice(0, 64);
+}
+
+function detectBrowserFromFingerprint(fingerprint) {
+  const haystack = (fingerprint || '').toLowerCase();
+  const has = (...tokens) => tokens.some(token => haystack.includes(token.toLowerCase()));
+
+  // Order matters: more specific brands first.
+  if (has('cometbrowser', 'comet browser', 'comet/', 'comet')) return 'Comet';
+  if (has('heliumbrowser', 'helium browser', 'helium/', 'helium')) return 'Helium';
+  if (has('edg/', 'microsoft edge', 'edge/')) return 'Microsoft Edge';
+  if (has('brave')) return 'Brave';
+  if (has('vivaldi')) return 'Vivaldi';
+  if (has('opr/', 'opera')) return 'Opera';
+  if (has('chrome/', 'google chrome')) return 'Google Chrome';
   return 'Chromium Browser';
+}
+
+async function detectBrowser() {
+  const ua = navigator.userAgent || '';
+  const brands = Array.isArray(navigator.userAgentData?.brands)
+    ? navigator.userAgentData.brands.map(b => b.brand || '').join(' ')
+    : '';
+
+  let fullVersionBrands = '';
+  if (navigator.userAgentData?.getHighEntropyValues) {
+    try {
+      const entropy = await navigator.userAgentData.getHighEntropyValues(['fullVersionList']);
+      if (Array.isArray(entropy?.fullVersionList)) {
+        fullVersionBrands = entropy.fullVersionList.map(b => b.brand || '').join(' ');
+      }
+    } catch {}
+  }
+
+  let runtimeBrowserName = '';
+  if (chrome?.runtime?.getBrowserInfo) {
+    try {
+      const info = await chrome.runtime.getBrowserInfo();
+      runtimeBrowserName = info?.name || '';
+    } catch {}
+  }
+
+  const fingerprint = `${runtimeBrowserName} ${fullVersionBrands} ${brands} ${ua}`;
+  return detectBrowserFromFingerprint(fingerprint);
+}
+
+function getEffectiveBrowserName(detectedName) {
+  const override = normalizeBrowserName(settings.browserNameOverride);
+  return override || detectedName;
 }
 
 // ─── Unique Browser ID ────────────────────────────────────────────────────────
 async function getOrCreateBrowserId() {
   const result = await chrome.storage.local.get(['synctabs_browser_id', 'synctabs_browser_name']);
+  const detected = await detectBrowser();
+  const effectiveName = getEffectiveBrowserName(detected);
+
   if (result.synctabs_browser_id) {
     browserId = result.synctabs_browser_id;
-    // Always re-detect; UA can change after browser update
-    browserName = detectBrowser();
+    // Always re-evaluate; UA can change after browser update and user may set override
+    browserName = effectiveName;
     // Persist updated name
     if (browserName !== result.synctabs_browser_name) {
       await chrome.storage.local.set({ synctabs_browser_name: browserName });
@@ -81,15 +126,30 @@ async function getOrCreateBrowserId() {
     return;
   }
   // First-time install
-  const detected = detectBrowser();
   const hex = Array.from(crypto.getRandomValues(new Uint8Array(8)))
     .map(b => b.toString(16).padStart(2, '0')).join('');
-  browserId = `${detected.replace(/\s+/g, '-').toLowerCase()}-${hex}`;
-  browserName = detected;
+  browserId = `${effectiveName.replace(/\s+/g, '-').toLowerCase()}-${hex}`;
+  browserName = effectiveName;
   await chrome.storage.local.set({
     synctabs_browser_id: browserId,
     synctabs_browser_name: browserName,
   });
+}
+
+async function refreshBrowserName() {
+  const detected = await detectBrowser();
+  const effectiveName = getEffectiveBrowserName(detected);
+  if (!effectiveName || effectiveName === browserName) return false;
+
+  browserName = effectiveName;
+  await chrome.storage.local.set({ synctabs_browser_name: browserName });
+
+  if (ws && ws.readyState === WebSocket.OPEN && browserId) {
+    ws.send(JSON.stringify({ type: 'register', browserId, browserName }));
+    const tabs = await collectTabs();
+    ws.send(JSON.stringify({ type: 'tabs-update', tabs }));
+  }
+  return true;
 }
 
 // ─── URL Validation ──────────────────────────────────────────────────────────
@@ -239,7 +299,7 @@ async function connectWebSocket() {
     await saveTabsLocally(tabs);
     if (socket.readyState !== WebSocket.OPEN) return;
     socket.send(JSON.stringify({ type: 'tabs-update', tabs }));
-    notifyPopup({ type: 'connection-status', connected: true, serverDetected: true });
+    notifyPopup({ type: 'connection-status', connected: true, serverDetected: true, browserName });
   };
 
   ws.onmessage = async (event) => {
@@ -312,7 +372,7 @@ async function connectWebSocket() {
     console.log('[SyncTabs] Disconnected');
     isConnected = false;
     ws = null;
-    notifyPopup({ type: 'connection-status', connected: false, serverDetected });
+    notifyPopup({ type: 'connection-status', connected: false, serverDetected, browserName });
     scheduleReconnect();
   };
 
@@ -464,8 +524,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     }
     case 'update-settings': {
       (async () => {
+        await waitForInit();
         const oldEnabled = settings.serverEnabled;
         await saveSettings(msg.settings);
+        await refreshBrowserName();
         if (settings.serverEnabled && !oldEnabled) {
           const found = await probeServer();
           if (found) connectWebSocket();
